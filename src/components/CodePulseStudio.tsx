@@ -15,12 +15,16 @@ import {
   Play,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Terminal,
+  Workflow,
   XCircle,
 } from "lucide-react";
 import { DependencyGraph } from "@/components/DependencyGraph";
 import { DiffViewer } from "@/components/DiffViewer";
+import { KnowledgeCorePanel } from "@/components/KnowledgeCorePanel";
+import { RepoSagePipeline } from "@/components/RepoSagePipeline";
 import { DEMO_SCENARIOS } from "@/lib/demo/scenarios";
 import type {
   CodebaseGraph,
@@ -30,8 +34,9 @@ import type {
   ProviderConfig,
   VerificationRunResult,
 } from "@/types/codepulse";
+import type { GateBundle, RepoSageRun } from "@/types/reposage";
 
-type WorkspaceTab = "debugger" | "graph" | "pr-review";
+type WorkspaceTab = "lifecycle" | "debugger" | "graph" | "pr-review" | "governance";
 type OutputSubTab = "diff" | "test" | "verify";
 
 interface VerifyComparison {
@@ -42,13 +47,18 @@ interface VerifyComparison {
 interface CodePulseStudioProps {
   initialGraph: CodebaseGraph;
   initialDebugResult: DebugAnalysisResult;
+  initialRepoSageRun: RepoSageRun;
+  initialGateG1: GateBundle;
 }
 
 export function CodePulseStudio({
   initialGraph,
   initialDebugResult,
+  initialRepoSageRun,
+  initialGateG1,
 }: CodePulseStudioProps) {
-  const [activeTab, setActiveTab] = useState<WorkspaceTab>("debugger");
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>("lifecycle");
+  const [memoryRefreshSignal, setMemoryRefreshSignal] = useState<number>(0);
   const [selectedScenarioId, setSelectedScenarioId] = useState<string>(DEMO_SCENARIOS[0].id);
 
   const initialScenario = DEMO_SCENARIOS[0];
@@ -280,17 +290,17 @@ export function CodePulseStudio({
               <div>
                 <div className="flex items-center gap-2">
                   <h1 className="text-base sm:text-lg font-bold tracking-tight text-white">
-                    CodePulse <span className="text-orange-400 font-mono">{"// AI"}</span>
+                    RepoSage <span className="text-orange-400 font-mono">{"// CodePulse AI"}</span>
                   </h1>
                   <span className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-mono uppercase tracking-wider bg-cyan-500/10 text-cyan-300 border border-cyan-500/25">
                     <Activity className="w-3 h-3" />
                     {providerConfig.apiKey
                       ? `${providerConfig.provider.toUpperCase()} BYOK`
-                      : "AST Engine Active"}
+                      : "6-Agent Lifecycle Active"}
                   </span>
                 </div>
                 <p className="text-[11px] font-mono text-zinc-400">
-                  Autonomous Debugger • Blast-Radius Graph • RED→GREEN Sandbox Gate
+                  M1–M6 Agentic SDLC • Gates G1 & G2 • Persistent Graph + Decision Memory • RED→GREEN Sandbox
                 </p>
               </div>
             </div>
@@ -389,9 +399,11 @@ export function CodePulseStudio({
           <nav className="flex items-center gap-1 overflow-x-auto" aria-label="Workspace modes">
             {(
               [
-                { id: "debugger", label: "01 // Autonomous Debugger", icon: Terminal },
-                { id: "graph", label: "02 // AST Graph & Audit", icon: Layers },
-                { id: "pr-review", label: "03 // PR Diff Reviewer", icon: GitPullRequest },
+                { id: "lifecycle", label: "01 // Lifecycle Pipeline (G1→G2)", icon: Workflow },
+                { id: "debugger", label: "02 // Debugger & Verifier", icon: Terminal },
+                { id: "graph", label: "03 // M1 Knowledge Core", icon: Layers },
+                { id: "pr-review", label: "04 // M4 PR Reviewer", icon: GitPullRequest },
+                { id: "governance", label: "05 // Contracts & Costs", icon: ShieldCheck },
               ] as const
             ).map((tab) => {
               const Icon = tab.icon;
@@ -528,6 +540,18 @@ export function CodePulseStudio({
             </div>
           </div>
         </section>
+
+        {/* TAB 0: REPOSAGE LIFECYCLE PIPELINE */}
+        {activeTab === "lifecycle" && (
+          <RepoSagePipeline
+            initialRun={initialRepoSageRun}
+            initialGateG1={initialGateG1}
+            workspaceFiles={files}
+            workspaceRepo={repoLabel}
+            providerConfig={providerConfig}
+            onDecisionRecorded={() => setMemoryRefreshSignal((n) => n + 1)}
+          />
+        )}
 
         {/* TAB 1: AUTONOMOUS DEBUGGER */}
         {activeTab === "debugger" && (
@@ -993,6 +1017,13 @@ export function CodePulseStudio({
                 </div>
               )}
             </div>
+
+            <KnowledgeCorePanel
+              files={files}
+              repoLabel={repoLabel}
+              refreshSignal={memoryRefreshSignal}
+              mode="memory"
+            />
           </div>
         )}
 
@@ -1101,6 +1132,16 @@ export function CodePulseStudio({
               )}
             </div>
           </div>
+        )}
+
+        {/* TAB 5: GOVERNANCE, CONTRACTS & COSTS */}
+        {activeTab === "governance" && (
+          <KnowledgeCorePanel
+            files={files}
+            repoLabel={repoLabel}
+            refreshSignal={memoryRefreshSignal}
+            mode="governance"
+          />
         )}
       </main>
     </div>

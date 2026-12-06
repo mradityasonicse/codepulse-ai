@@ -15,9 +15,9 @@ const jetbrainsMono = JetBrains_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "CodePulse AI — Autonomous Codebase Intelligence & Debugger",
+  title: "RepoSage — Unified Agentic Software Engineering Platform",
   description:
-    "AST-grounded multi-step debugging agent, interactive blast-radius graph, sandboxed RED-to-GREEN test verification, and automated PR security review.",
+    "Six-agent lifecycle framework (M1–M6) with checkpointed state machine, mandatory human gates G1 & G2, persistent AST/vector/decision memory, and sandboxed RED-to-GREEN verification.",
 };
 
 export default function RootLayout({
