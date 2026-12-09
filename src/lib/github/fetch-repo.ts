@@ -1,4 +1,8 @@
-import type { CodeFile } from "@/types/codepulse";
+import type {
+  CodeFile,
+  GitHubIssueSummary,
+  GitHubPRSummary,
+} from "@/types/codepulse";
 
 const ALLOWED_EXTENSIONS = new Set([
   ".ts",
@@ -121,4 +125,116 @@ export async function fetchPublicGitHubRepo(
     defaultBranch,
     files: files.filter((f) => f.content.length > 0),
   };
+}
+
+function buildGitHubHeaders(accept = "application/vnd.github+json"): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: accept,
+    "User-Agent": "CodePulse-AI-Analyzer",
+  };
+  if (process.env.GITHUB_TOKEN) {
+    headers.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+  }
+  return headers;
+}
+
+export async function fetchGitHubIssuesAndPRs(repoInput: string): Promise<{
+  owner: string;
+  repo: string;
+  issues: GitHubIssueSummary[];
+  pullRequests: GitHubPRSummary[];
+}> {
+  const parsed = parseGitHubRepoInput(repoInput);
+  if (!parsed) {
+    throw new Error("Invalid GitHub repository format.");
+  }
+
+  const headers = buildGitHubHeaders();
+  const base = `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}`;
+
+  const [issuesRes, prsRes] = await Promise.all([
+    fetch(`${base}/issues?state=open&per_page=8`, { headers, signal: AbortSignal.timeout(8_000) }),
+    fetch(`${base}/pulls?state=open&per_page=8`, { headers, signal: AbortSignal.timeout(8_000) }),
+  ]);
+
+  const rawIssues = issuesRes.ok
+    ? ((await issuesRes.json()) as Array<{
+        number: number;
+        title: string;
+        body?: string | null;
+        state: string;
+        user?: { login?: string };
+        labels?: Array<{ name?: string }>;
+        html_url: string;
+        created_at: string;
+        pull_request?: unknown;
+      }>)
+    : [];
+
+  const rawPrs = prsRes.ok
+    ? ((await prsRes.json()) as Array<{
+        number: number;
+        title: string;
+        state: string;
+        user?: { login?: string };
+        head?: { ref?: string };
+        base?: { ref?: string };
+        html_url: string;
+        diff_url: string;
+        created_at: string;
+      }>)
+    : [];
+
+  const issues: GitHubIssueSummary[] = rawIssues
+    .filter((i) => !i.pull_request)
+    .slice(0, 6)
+    .map((i) => ({
+      number: i.number,
+      title: i.title,
+      body: (i.body ?? "").slice(0, 2000),
+      state: i.state,
+      author: i.user?.login ?? "unknown",
+      labels: (i.labels ?? []).map((l) => l.name ?? "").filter(Boolean),
+      url: i.html_url,
+      createdAt: i.created_at,
+    }));
+
+  const pullRequests: GitHubPRSummary[] = rawPrs.slice(0, 6).map((p) => ({
+    number: p.number,
+    title: p.title,
+    state: p.state,
+    author: p.user?.login ?? "unknown",
+    headRef: p.head?.ref ?? "feature",
+    baseRef: p.base?.ref ?? "main",
+    url: p.html_url,
+    diffUrl: p.diff_url,
+    createdAt: p.created_at,
+  }));
+
+  return {
+    owner: parsed.owner,
+    repo: parsed.repo,
+    issues,
+    pullRequests,
+  };
+}
+
+export async function fetchGitHubPullRequestDiff(
+  repoInput: string,
+  prNumber: number
+): Promise<string> {
+  const parsed = parseGitHubRepoInput(repoInput);
+  if (!parsed) {
+    throw new Error("Invalid GitHub repository format.");
+  }
+  const url = `https://api.github.com/repos/${encodeURIComponent(parsed.owner)}/${encodeURIComponent(parsed.repo)}/pulls/${prNumber}`;
+  const res = await fetch(url, {
+    headers: buildGitHubHeaders("application/vnd.github.v3.diff"),
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch PR #${prNumber} diff (${res.status}).`);
+  }
+  const text = await res.text();
+  return text.slice(0, 80_000);
 }

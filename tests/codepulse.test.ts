@@ -2,10 +2,12 @@ import { describe, expect, it } from "bun:test";
 import { buildCodebaseGraph, computeBlastRadius } from "@/lib/analyzer/ast-graph";
 import { createUnifiedDiff, parseUnifiedDiff } from "@/lib/analyzer/diff-engine";
 import { runSandboxedVerificationAsync } from "@/lib/analyzer/sandbox-runner";
+import { runVirtualTscDiagnostics } from "@/lib/analyzer/tsc-diagnostics";
 import {
   reviewPullRequestDiff,
   runAutonomousDebugPipeline,
 } from "@/lib/ai/agent-orchestrator";
+import { runBenchmarkSuite } from "@/lib/benchmarks/suite";
 import { DEMO_SCENARIOS } from "@/lib/demo/scenarios";
 import { parseGitHubRepoInput } from "@/lib/github/fetch-repo";
 
@@ -106,5 +108,51 @@ describe("CodePulse AI Core Engine", () => {
       repo: "codepulse-ai",
     });
     expect(parseGitHubRepoInput("invalid input with spaces")).toBeNull();
+  });
+
+  it("runs in-memory TypeScript compiler diagnostics accurately", () => {
+    const buggy = [
+      {
+        path: "src/broken.ts",
+        content: `export function add(a: number, b: number): number {\n  return a + "oops";\n}\n`,
+      },
+    ];
+    const clean = [
+      {
+        path: "src/broken.ts",
+        content: `export function add(a: number, b: number): number {\n  return a + b;\n}\n`,
+      },
+    ];
+    expect(runVirtualTscDiagnostics(buggy).length).toBeGreaterThan(0);
+    expect(runVirtualTscDiagnostics(clean)).toHaveLength(0);
+  });
+
+  it("detects expanded OWASP security rules (XSS, Path Traversal, SSRF, Weak Crypto)", () => {
+    const graph = buildCodebaseGraph([
+      {
+        path: "src/vuln.ts",
+        content: `import crypto from "crypto";
+export function bad(req: { query: string; file: string; url: string }, el: { innerHTML: string }) {
+  el.innerHTML = req.query;
+  const p = path.join("/uploads", req.file);
+  const h = crypto.createHash("md5").update(p).digest("hex");
+  return fetch(\`https://proxy/\${req.url}\`) + h;
+}`,
+      },
+    ]);
+    const ruleIds = new Set(graph.findings.map((f) => f.ruleId));
+    expect(ruleIds.has("CP-SEC-006")).toBe(true);
+    expect(ruleIds.has("CP-SEC-007")).toBe(true);
+    expect(ruleIds.has("CP-SEC-008")).toBe(true);
+    expect(ruleIds.has("CP-SEC-009")).toBe(true);
+  });
+
+  it("passes 100% of the 10-case SWE & AppSec RED->GREEN benchmark suite", async () => {
+    const report = await runBenchmarkSuite();
+    expect(report.totalCases).toBe(10);
+    expect(report.passedCases).toBe(10);
+    expect(report.passAt1Rate).toBe(100);
+    expect(report.localizationAccuracy).toBe(100);
+    expect(report.redToGreenRate).toBe(100);
   });
 });

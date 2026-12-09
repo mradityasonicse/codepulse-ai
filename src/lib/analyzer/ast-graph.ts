@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { runVirtualTscDiagnostics } from "@/lib/analyzer/tsc-diagnostics";
 import type {
   CodebaseGraph,
   CodeFile,
@@ -256,6 +257,46 @@ const SECURITY_RULES: SecurityRule[] = [
     remediation: "Wrap JSON.parse in try/catch and validate the parsed object with Zod.",
     pattern: /JSON\.parse\(/,
   },
+  {
+    ruleId: "CP-SEC-006",
+    severity: "critical",
+    title: "DOM XSS Sink (innerHTML / dangerouslySetInnerHTML)",
+    description: "Assigning unsanitized HTML strings to DOM sinks enables Cross-Site Scripting (XSS).",
+    remediation: "Use textContent or sanitize HTML with DOMPurify before rendering.",
+    pattern: /(\.innerHTML\s*=|dangerouslySetInnerHTML\s*:\s*\{\s*__html)/,
+  },
+  {
+    ruleId: "CP-SEC-007",
+    severity: "high",
+    title: "Path Traversal Vector (Unchecked File Path Join)",
+    description: "Joining user-supplied paths without resolving & checking root prefix allows '../' escape.",
+    remediation: "Use path.resolve(baseDir, input) and verify resolved.startsWith(path.resolve(baseDir) + path.sep).",
+    pattern: /\b(path\.join|readFileSync|readFile|createReadStream)\s*\([^)]*(req\.|params\.|query\.|userPath|filePath|filename|input)/,
+  },
+  {
+    ruleId: "CP-SEC-008",
+    severity: "high",
+    title: "Server-Side Request Forgery (SSRF) Risk",
+    description: "Passing unvalidated external URLs to fetch/axios exposes internal metadata endpoints.",
+    remediation: "Validate URL protocol (https:), allowlist target hostnames, and block private IP ranges.",
+    pattern: /\bfetch\s*\(\s*(`[^`]*\$\{|req\.|params\.|query\.|targetUrl|webhookUrl)/,
+  },
+  {
+    ruleId: "CP-SEC-009",
+    severity: "medium",
+    title: "Weak Cryptographic Hash (MD5 / SHA-1)",
+    description: "MD5 and SHA-1 are collision-vulnerable and unsuitable for integrity or password hashing.",
+    remediation: "Use SHA-256/SHA-512 for digests and Argon2id/scrypt/bcrypt for passwords.",
+    pattern: /createHash\s*\(\s*["'](md5|sha1)["']\s*\)/i,
+  },
+  {
+    ruleId: "CP-REL-004",
+    severity: "low",
+    title: "Empty Catch Block Swallows Runtime Errors",
+    description: "Empty catch blocks hide unexpected exceptions and corrupt downstream invariants.",
+    remediation: "Log structured error context or rethrow domain-specific errors.",
+    pattern: /\bcatch\s*(\([^)]*\))?\s*\{\s*\}/,
+  },
 ];
 
 export function scanFileFindings(file: CodeFile): SecurityFinding[] {
@@ -484,6 +525,7 @@ export function buildCodebaseGraph(rawFiles: CodeFile[]): CodebaseGraph {
       .slice(0, 3)
       .map((n) => n.id),
     findings: allFindings,
+    compilerDiagnostics: runVirtualTscDiagnostics(files),
     metrics: {
       totalFiles: nodes.length,
       totalLoc: nodes.reduce((sum, n) => sum + n.loc, 0),

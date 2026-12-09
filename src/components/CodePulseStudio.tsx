@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Cpu,
   FileCode2,
+  Gauge,
   GitBranch,
   GitPullRequest,
   KeyRound,
@@ -21,6 +22,7 @@ import {
   Workflow,
   XCircle,
 } from "lucide-react";
+import { BenchmarkLabPanel } from "@/components/BenchmarkLabPanel";
 import { DependencyGraph } from "@/components/DependencyGraph";
 import { DiffViewer } from "@/components/DiffViewer";
 import { KnowledgeCorePanel } from "@/components/KnowledgeCorePanel";
@@ -30,13 +32,15 @@ import type {
   CodebaseGraph,
   CodeFile,
   DebugAnalysisResult,
+  GitHubIssueSummary,
+  GitHubPRSummary,
   PRReviewResult,
   ProviderConfig,
   VerificationRunResult,
 } from "@/types/codepulse";
 import type { GateBundle, RepoSageRun } from "@/types/reposage";
 
-type WorkspaceTab = "lifecycle" | "debugger" | "graph" | "pr-review" | "governance";
+type WorkspaceTab = "lifecycle" | "debugger" | "graph" | "pr-review" | "governance" | "benchmarks";
 type OutputSubTab = "diff" | "test" | "verify";
 
 interface VerifyComparison {
@@ -71,6 +75,9 @@ export function CodePulseStudio({
   const [githubInput, setGithubInput] = useState<string>("");
   const [repoLabel, setRepoLabel] = useState<string>("demo/payment-gateway");
   const [isLoadingRepo, setIsLoadingRepo] = useState<boolean>(false);
+  const [githubIssues, setGithubIssues] = useState<GitHubIssueSummary[]>([]);
+  const [githubPrs, setGithubPrs] = useState<GitHubPRSummary[]>([]);
+  const [activeGithubSlug, setActiveGithubSlug] = useState<string | null>(null);
 
   // BYOK Provider state (kept only in React state)
   const [showKeyDrawer, setShowKeyDrawer] = useState<boolean>(false);
@@ -177,9 +184,11 @@ export function CodePulseStudio({
       if (!res.ok) throw new Error(data.error || "Failed to load GitHub repository");
 
       const loadedFiles = data.files as CodeFile[];
+      const slug = `${data.owner}/${data.repo}`;
       setFiles(loadedFiles);
       setActiveFilePath(loadedFiles[0]?.path ?? "");
       setRepoLabel(`${data.repo} (${data.defaultBranch})`);
+      setActiveGithubSlug(slug);
       setGraph(data.graph as CodebaseGraph);
       const topHotspot = data.graph?.hotspots?.[0] ?? loadedFiles[0]?.path ?? null;
       setSelectedNodeId(topHotspot);
@@ -187,10 +196,62 @@ export function CodePulseStudio({
         `Audit hotspot ${topHotspot ?? loadedFiles[0]?.path}: inspect high-complexity paths and security findings.`
       );
       setActiveTab("graph");
+
+      // Fetch open issues & PRs in parallel (non-blocking)
+      void fetch("/api/github-context", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ githubRepo: slug }),
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((ctx) => {
+          if (ctx) {
+            setGithubIssues((ctx.issues ?? []) as GitHubIssueSummary[]);
+            setGithubPrs((ctx.pullRequests ?? []) as GitHubPRSummary[]);
+          }
+        })
+        .catch(() => {});
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : "GitHub import error");
     } finally {
       setIsLoadingRepo(false);
+    }
+  };
+
+  const handleTriageGitHubIssue = (issue: GitHubIssueSummary) => {
+    const issueLog = `GitHub Issue #${issue.number}: ${issue.title}\n\n${issue.body}`;
+    setErrorLog(issueLog);
+    setActiveTab("debugger");
+    void runDebugAgent(files, issueLog, `Issue #${issue.number}: ${issue.title}`);
+  };
+
+  const handleAuditGitHubPR = async (pr: GitHubPRSummary) => {
+    if (!activeGithubSlug) return;
+    setIsReviewingPr(true);
+    setActiveTab("pr-review");
+    setBannerError(null);
+    try {
+      const ctxRes = await fetch("/api/github-context", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ githubRepo: activeGithubSlug, prNumber: pr.number }),
+      });
+      const ctxData = await ctxRes.json();
+      if (!ctxRes.ok) throw new Error(ctxData.error || "Failed to load PR diff");
+      const diffText = String(ctxData.diffText ?? "");
+      setDiffInput(diffText);
+      const reviewRes = await fetch("/api/review-pr", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ diffText }),
+      });
+      const reviewData = await reviewRes.json();
+      if (!reviewRes.ok) throw new Error(reviewData.error || "PR review failed");
+      setPrReview(reviewData as PRReviewResult);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : "PR audit error");
+    } finally {
+      setIsReviewingPr(false);
     }
   };
 
@@ -404,6 +465,7 @@ export function CodePulseStudio({
                 { id: "graph", label: "03 // M1 Knowledge Core", icon: Layers },
                 { id: "pr-review", label: "04 // M4 PR Reviewer", icon: GitPullRequest },
                 { id: "governance", label: "05 // Contracts & Costs", icon: ShieldCheck },
+                { id: "benchmarks", label: "06 // Benchmark Lab", icon: Gauge },
               ] as const
             ).map((tab) => {
               const Icon = tab.icon;
@@ -1024,6 +1086,103 @@ export function CodePulseStudio({
               refreshSignal={memoryRefreshSignal}
               mode="memory"
             />
+
+            {/* Virtual TypeScript Compiler Diagnostics */}
+            <div className="panel-surface rounded-xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Terminal className="w-4 h-4 text-cyan-400" />
+                  <h2 className="text-sm font-semibold text-white">
+                    In-Memory TypeScript Compiler Diagnostics ({graph.compilerDiagnostics?.length ?? 0})
+                  </h2>
+                </div>
+                <span className="text-[11px] font-mono text-zinc-500">
+                  ts.createProgram --strict
+                </span>
+              </div>
+              {!graph.compilerDiagnostics || graph.compilerDiagnostics.length === 0 ? (
+                <div className="inset-surface rounded-lg p-3.5 text-xs font-mono text-emerald-400">
+                  0 TypeScript syntactic/semantic compiler errors detected across virtual program.
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {graph.compilerDiagnostics.slice(0, 12).map((d, idx) => (
+                    <div
+                      key={`${d.file}-${d.line}-${d.code}-${idx}`}
+                      className="inset-surface rounded-lg px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs font-mono"
+                    >
+                      <span className="text-red-300">
+                        TS{d.code} ({d.file}:{d.line}:{d.column})
+                      </span>
+                      <span className="text-zinc-300 flex-1 min-w-[200px]">{d.message}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Live GitHub Issues & Open PRs Triage Strip */}
+            {(githubIssues.length > 0 || githubPrs.length > 0) && (
+              <div className="panel-surface rounded-xl p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <GitBranch className="w-4 h-4 text-orange-400" />
+                    <h2 className="text-sm font-semibold text-white">
+                      Live GitHub Issues &amp; Open PRs ({activeGithubSlug})
+                    </h2>
+                  </div>
+                  <span className="text-[11px] font-mono text-zinc-400">
+                    1-Click Autonomous Triage or PR Diff Audit
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  {githubIssues.map((issue) => (
+                    <div
+                      key={`issue-${issue.number}`}
+                      className="inset-surface rounded-lg p-3 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-white truncate">
+                          #{issue.number} {issue.title}
+                        </div>
+                        <div className="text-[11px] font-mono text-zinc-400">
+                          Issue by @{issue.author}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleTriageGitHubIssue(issue)}
+                        className="px-2.5 py-1 rounded text-[11px] font-mono font-semibold bg-orange-500/15 text-orange-300 border border-orange-500/35 hover:bg-orange-500/25 shrink-0"
+                      >
+                        Triage Issue
+                      </button>
+                    </div>
+                  ))}
+                  {githubPrs.map((pr) => (
+                    <div
+                      key={`pr-${pr.number}`}
+                      className="inset-surface rounded-lg p-3 flex items-center justify-between gap-3"
+                    >
+                      <div className="min-w-0">
+                        <div className="text-xs font-semibold text-white truncate">
+                          PR #{pr.number} {pr.title}
+                        </div>
+                        <div className="text-[11px] font-mono text-zinc-400">
+                          {pr.headRef} → {pr.baseRef}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleAuditGitHubPR(pr)}
+                        className="px-2.5 py-1 rounded text-[11px] font-mono font-semibold bg-cyan-500/15 text-cyan-300 border border-cyan-500/35 hover:bg-cyan-500/25 shrink-0"
+                      >
+                        Audit PR Diff
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -1143,6 +1302,9 @@ export function CodePulseStudio({
             mode="governance"
           />
         )}
+
+        {/* TAB 6: EMPIRICAL BENCHMARK LAB */}
+        {activeTab === "benchmarks" && <BenchmarkLabPanel />}
       </main>
     </div>
   );

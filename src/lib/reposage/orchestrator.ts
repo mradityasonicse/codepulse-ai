@@ -14,7 +14,7 @@ import {
   estimateCostUsd,
   sanitizeContentAsData,
 } from "@/lib/reposage/policies";
-import { getRepoSageStore } from "@/lib/reposage/store";
+import { getRepoSageStore, persistRepoSageStore } from "@/lib/reposage/store";
 import type { ProviderConfig } from "@/types/codepulse";
 import type {
   AgentModuleId,
@@ -393,6 +393,7 @@ export async function startRepoSageRun(
   };
 
   store.gates.set(g1Id, gateG1);
+  persistRepoSageStore();
   return { run, gateG1 };
 }
 
@@ -809,6 +810,7 @@ export async function submitGateDecision(
       durationMs: 1,
       status: "escalated",
     });
+    persistRepoSageStore();
     return { run, gate, recordedDecision: decisionRecord };
   }
 
@@ -828,6 +830,7 @@ export async function submitGateDecision(
     });
 
     const post = await executePostPlanStages(run, payload.providerConfig);
+    persistRepoSageStore();
     return {
       run: post.run,
       gate,
@@ -852,5 +855,6 @@ export async function submitGateDecision(
   });
 
   executeReleaseStage(run, decisionRecord.id);
+  persistRepoSageStore();
   return { run, gate, recordedDecision: decisionRecord };
 }

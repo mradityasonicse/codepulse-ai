@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import type {
   AgentModuleId,
   DecisionMemoryRecord,
@@ -25,6 +27,22 @@ interface RepoSageStoreState {
     vectorChunks: number;
     licenseDetected: string;
   };
+}
+
+interface PersistedSnapshot {
+  runs: Array<[string, RepoSageRun]>;
+  gates: Array<[string, GateBundle]>;
+  decisions: DecisionMemoryRecord[];
+  costLedger: CostLedgerEntry[];
+  lastIndexMeta: RepoSageStoreState["lastIndexMeta"];
+}
+
+function resolveStoreFilePath(): string {
+  const localDir = path.join(process.cwd(), ".codepulse");
+  if (process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME) {
+    return path.join("/tmp", "codepulse-store.json");
+  }
+  return path.join(localDir, "store.json");
 }
 
 const SEEDED_DECISIONS: DecisionMemoryRecord[] = [
@@ -79,7 +97,7 @@ declare global {
   var __repoSageStore: RepoSageStoreState | undefined;
 }
 
-function createInitialStore(): RepoSageStoreState {
+function createSeededState(): RepoSageStoreState {
   return {
     runs: new Map<string, RepoSageRun>(),
     gates: new Map<string, GateBundle>(),
@@ -117,6 +135,47 @@ function createInitialStore(): RepoSageStoreState {
   };
 }
 
+function createInitialStore(): RepoSageStoreState {
+  const storePath = resolveStoreFilePath();
+  try {
+    if (fs.existsSync(storePath)) {
+      const raw = fs.readFileSync(storePath, "utf8");
+      const snap = JSON.parse(raw) as PersistedSnapshot;
+      if (Array.isArray(snap.decisions) && Array.isArray(snap.runs) && Array.isArray(snap.gates)) {
+        return {
+          runs: new Map<string, RepoSageRun>(snap.runs.slice(-25)),
+          gates: new Map<string, GateBundle>(snap.gates.slice(-50)),
+          decisions: snap.decisions.slice(0, 100),
+          costLedger: Array.isArray(snap.costLedger) ? snap.costLedger.slice(-200) : [],
+          lastIndexMeta: snap.lastIndexMeta ?? createSeededState().lastIndexMeta,
+        };
+      }
+    }
+  } catch {
+    // Fall back cleanly to seeded store if disk file is unavailable or corrupt
+  }
+  return createSeededState();
+}
+
+export function persistRepoSageStore() {
+  const store = globalThis.__repoSageStore;
+  if (!store) return;
+  try {
+    const storePath = resolveStoreFilePath();
+    fs.mkdirSync(path.dirname(storePath), { recursive: true });
+    const snapshot: PersistedSnapshot = {
+      runs: Array.from(store.runs.entries()).slice(-25),
+      gates: Array.from(store.gates.entries()).slice(-50),
+      decisions: store.decisions.slice(0, 100),
+      costLedger: store.costLedger.slice(-200),
+      lastIndexMeta: store.lastIndexMeta,
+    };
+    fs.writeFileSync(storePath, JSON.stringify(snapshot), "utf8");
+  } catch {
+    // Persistence is best-effort on constrained serverless filesystems
+  }
+}
+
 export function getRepoSageStore(): RepoSageStoreState {
   if (!globalThis.__repoSageStore) {
     globalThis.__repoSageStore = createInitialStore();
@@ -125,5 +184,5 @@ export function getRepoSageStore(): RepoSageStoreState {
 }
 
 export function resetRepoSageStoreForTests() {
-  globalThis.__repoSageStore = createInitialStore();
+  globalThis.__repoSageStore = createSeededState();
 }

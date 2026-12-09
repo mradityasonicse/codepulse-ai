@@ -27,3 +27,6 @@ Thumbs.db
 *.tsbuildinfo
 next-env.d.ts
 .vercel
+.codepulse/
+
+.vercel

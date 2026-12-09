@@ -48,6 +48,7 @@ export interface CodebaseGraph {
   circularDependencies: string[][];
   hotspots: string[];
   findings: SecurityFinding[];
+  compilerDiagnostics?: CompilerDiagnostic[];
   metrics: {
     totalFiles: number;
     totalLoc: number;
@@ -97,6 +98,8 @@ export interface DebugAnalysisResult {
   };
   steps: AgentStepLog[];
   findings: SecurityFinding[];
+  compilerDiagnosticsBefore?: CompilerDiagnostic[];
+  compilerDiagnosticsAfter?: CompilerDiagnostic[];
 }
 
 export interface PRReviewFinding {
@@ -145,6 +148,68 @@ export interface DemoScenario {
   errorLog: string;
   files: CodeFile[];
   sampleDiff: string;
+}
+
+export interface CompilerDiagnostic {
+  file: string;
+  line: number;
+  column: number;
+  code: number;
+  category: "error" | "warning";
+  message: string;
+}
+
+export interface GitHubIssueSummary {
+  number: number;
+  title: string;
+  body: string;
+  state: string;
+  author: string;
+  labels: string[];
+  url: string;
+  createdAt: string;
+}
+
+export interface GitHubPRSummary {
+  number: number;
+  title: string;
+  state: string;
+  author: string;
+  headRef: string;
+  baseRef: string;
+  url: string;
+  diffUrl: string;
+  createdAt: string;
+}
+
+export interface BenchmarkCaseResult {
+  id: string;
+  title: string;
+  category: string;
+  severity: "critical" | "high" | "medium" | "low";
+  primaryFile: string;
+  detectedFile: string;
+  localizationHit: boolean;
+  baselineRedPassed: boolean;
+  patchedGreenPassed: boolean;
+  redToGreenVerified: boolean;
+  tscErrorsBefore: number;
+  tscErrorsAfter: number;
+  securityFindingsCount: number;
+  latencyMs: number;
+  passed: boolean;
+}
+
+export interface BenchmarkSuiteReport {
+  generatedAt: string;
+  totalCases: number;
+  passedCases: number;
+  passAt1Rate: number;
+  localizationAccuracy: number;
+  redToGreenRate: number;
+  avgLatencyMs: number;
+  totalDurationMs: number;
+  cases: BenchmarkCaseResult[];
 }
 
 export const ProviderConfigSchema = z.object({

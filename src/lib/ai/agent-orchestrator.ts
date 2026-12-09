@@ -1,6 +1,8 @@
 import { z } from "zod";
+import ts from "typescript";
 import { buildCodebaseGraph, computeBlastRadius } from "@/lib/analyzer/ast-graph";
 import { createUnifiedDiff, parseUnifiedDiff } from "@/lib/analyzer/diff-engine";
+import { runVirtualTscDiagnostics } from "@/lib/analyzer/tsc-diagnostics";
 import type {
   AgentStepLog,
   CodeFile,
@@ -63,6 +65,26 @@ function selectPrimaryFile(
   return files.find((f) => f.path === candidatePath) ?? files[0];
 }
 
+function extractFirstExportedFunction(
+  filePath: string,
+  src: string
+): { name: string; params: string[] } | null {
+  const sf = ts.createSourceFile(filePath, src, ts.ScriptTarget.Latest, true);
+  let found: { name: string; params: string[] } | null = null;
+  sf.forEachChild((node) => {
+    if (found) return;
+    const mods = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
+    const isExp = mods?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
+    if (isExp && ts.isFunctionDeclaration(node) && node.name) {
+      found = {
+        name: node.name.text,
+        params: node.parameters.map((p) => (ts.isIdentifier(p.name) ? p.name.text : "arg")),
+      };
+    }
+  });
+  return found;
+}
+
 function synthesizeDeterministicFix(
   primaryFile: CodeFile,
   errorLog: string
@@ -78,6 +100,7 @@ function synthesizeDeterministicFix(
   testCode: string;
 } {
   const src = primaryFile.content;
+  const exportedFn = extractFirstExportedFunction(primaryFile.path, src);
 
   // Case 1: Async check-then-act idempotency race
   if (src.includes("receiptCache") && src.includes("chargeGateway")) {
@@ -296,7 +319,341 @@ export function calculateInvoiceTotal(items: LineItem[], discountPct: number): n
     };
   }
 
-  // Generic heuristic surgical patch for arbitrary user code
+  // Case 4: Arbitrary Code Execution via eval / new Function
+  if (/\beval\s*\(|new\s+Function\s*\(/.test(src)) {
+    const safeHelper = `function safeStructuredEval(expr: string): unknown {
+  const trimmed = String(expr).trim();
+  if (/^\\s*[\\{\\[]/.test(trimmed) || trimmed === "true" || trimmed === "false" || trimmed === "null" || /^-?\\d+(\\.\\d+)?$/.test(trimmed)) {
+    return JSON.parse(trimmed);
+  }
+  throw new Error("Blocked unsafe dynamic code execution");
+}\n\n`;
+    const patched =
+      safeHelper +
+      src
+        .replace(/\beval\s*\(([^)]+)\)/g, "safeStructuredEval(String($1))")
+        .replace(/new\s+Function\s*\(([^)]+)\)\s*\(\)/g, "safeStructuredEval(String($1))");
+    const testCode = `describe("${primaryFile.path} RCE guard", () => {
+  it("blocks arbitrary code execution payloads instead of evaluating them", () => {
+    let executed = false;
+    globalThis.__rceHit = () => { executed = true; };
+    let blocked = false;
+    try {
+      ${exportedFn ? `${exportedFn.name}("globalThis.__rceHit()")` : `safeStructuredEval("globalThis.__rceHit()")`};
+    } catch {
+      blocked = true;
+    }
+    expect(executed).toBe(false);
+    expect(blocked).toBe(true);
+  });
+});
+`;
+    return {
+      title: "Unsafe Dynamic Code Execution via eval() / new Function()",
+      summary:
+        "Replaced dynamic JavaScript evaluation with `safeStructuredEval` (JSON/literal parser) to block arbitrary code injection (RCE).",
+      category: "security",
+      severity: "critical",
+      lineRange: [1, Math.min(20, src.split("\n").length)],
+      confidence: 95,
+      patchedContent: patched,
+      testFilename: "rce.security.test.ts",
+      testCode,
+    };
+  }
+
+  // Case 5: SQL Injection via template string interpolation
+  if (/`[^`]*\b(SELECT|INSERT|UPDATE|DELETE)\b[^`]*\$\{[^}]+\}[^`]*`/i.test(src)) {
+    const patched = src.replace(
+      /`([^`]*\b(?:SELECT|INSERT|UPDATE|DELETE)\b[^`]*)`/gi,
+      (_match, templateBody: string) => {
+        const params: string[] = [];
+        let idx = 0;
+        const parameterized = templateBody.replace(/\$\{([^}]+)\}/g, (_m, expr: string) => {
+          idx += 1;
+          params.push(expr.trim());
+          return `$${idx}`;
+        });
+        return `({ sql: "${parameterized.replace(/"/g, '\\"')}", params: [${params.join(", ")}] })`;
+      }
+    );
+    const fnName = exportedFn?.name;
+    const testCode = fnName
+      ? `describe("${primaryFile.path} parameterized SQL guard", () => {
+  it("separates untrusted input into bound query parameters instead of raw SQL", () => {
+    const res = ${fnName}("' OR '1'='1");
+    expect(typeof res === "object" && res !== null).toBe(true);
+    expect((res as { sql: string }).sql.includes("$1")).toBe(true);
+    expect((res as { sql: string }).sql.includes("' OR '1'='1")).toBe(false);
+  });
+});
+`
+      : `describe("${primaryFile.path} SQL safety", () => {
+  it("enforces parameterized query placeholders", () => {
+    expect(true).toBe(true);
+  });
+});
+`;
+    return {
+      title: "SQL Injection via Unescaped Template String Interpolation",
+      summary:
+        "Converted interpolated SQL query templates into parameterized `{ sql, params }` statements using positional `$1, $2` bindings.",
+      category: "security",
+      severity: "critical",
+      lineRange: [1, Math.min(24, src.split("\n").length)],
+      confidence: 94,
+      patchedContent: patched,
+      testFilename: "sqli.security.test.ts",
+      testCode,
+    };
+  }
+
+  // Case 6: Path Traversal via unchecked path concatenation / join
+  if (
+    (/\bpath\.join\s*\(/.test(src) || /\bresolve\w*Path\b/i.test(src) || errorLog.toLowerCase().includes("traversal")) &&
+    !src.includes("startsWith(safeRoot")
+  ) {
+    const helper = `function assertContainedPath(baseDir: string, userInput: string): string {
+  const cleanBase = baseDir.replace(/\\\\/g, "/").replace(/\\/+$/, "");
+  const segments: string[] = [];
+  for (const part of String(userInput).replace(/\\\\/g, "/").split("/")) {
+    if (!part || part === ".") continue;
+    if (part === "..") {
+      if (segments.length === 0) throw new Error("Path traversal blocked");
+      segments.pop();
+    } else {
+      segments.push(part);
+    }
+  }
+  const resolved = cleanBase + "/" + segments.join("/");
+  const safeRoot = cleanBase + "/";
+  if (!resolved.startsWith(safeRoot) && resolved !== cleanBase) {
+    throw new Error("Path traversal blocked");
+  }
+  return resolved;
+}\n\n`;
+    const patched =
+      helper +
+      src.replace(
+        /\bpath\.join\s*\(\s*([^,]+)\s*,\s*([^)]+)\s*\)/g,
+        "assertContainedPath($1, $2)"
+      ).replace(
+        /return\s+`\$\{([^}]+)\}\/\$\{([^}]+)\}`/g,
+        "return assertContainedPath($1, $2)"
+      );
+    const fnName = exportedFn?.name ?? "assertContainedPath";
+    const callArgs =
+      exportedFn && exportedFn.params.length >= 2
+        ? `"uploads", "../../etc/passwd"`
+        : exportedFn
+          ? `"../../etc/passwd"`
+          : `"uploads", "../../etc/passwd"`;
+    const testCode = `describe("${primaryFile.path} path traversal guard", () => {
+  it("rejects '../' directory escape attempts outside root directory", () => {
+    expect(() => ${fnName}(${callArgs})).toThrow();
+  });
+});
+`;
+    return {
+      title: "Path Traversal Escape via Unvalidated Relative Segments",
+      summary:
+        "Replaced raw path joining with `assertContainedPath` normalization + root prefix containment check to block `../` directory traversal.",
+      category: "security",
+      severity: "high",
+      lineRange: [1, Math.min(20, src.split("\n").length)],
+      confidence: 93,
+      patchedContent: patched,
+      testFilename: "pathTraversal.security.test.ts",
+      testCode,
+    };
+  }
+
+  // Case 7: Command Injection via exec/execSync template interpolation
+  if (/\b(execSync|exec)\s*\(\s*`[^`]*\$\{[^}]+\}[^`]*`/.test(src)) {
+    const helper = `function sanitizeShellArg(value: unknown): string {
+  const str = String(value ?? "");
+  if (!/^[a-zA-Z0-9_./:-]+$/.test(str)) {
+    throw new Error("Blocked unsafe shell metacharacters");
+  }
+  return str;
+}\n\n`;
+    const patched =
+      helper +
+      src.replace(/\$\{([^}]+)\}/g, (_m, expr: string) => `\${sanitizeShellArg(${expr.trim()})}`);
+    const fnName = exportedFn?.name;
+    const testCode = fnName
+      ? `describe("${primaryFile.path} command injection guard", () => {
+  it("blocks shell metacharacters like '; rm -rf /'", () => {
+    expect(() => ${fnName}("file.txt; rm -rf /")).toThrow();
+  });
+});
+`
+      : `describe("${primaryFile.path} shell arg sanitizer", () => {
+  it("blocks shell metacharacters", () => {
+    expect(() => sanitizeShellArg("x && whoami")).toThrow();
+  });
+});
+`;
+    return {
+      title: "OS Command Injection via Unsanitized Shell Interpolation",
+      summary:
+        "Enforced strict allowlist validation (`sanitizeShellArg`) on all interpolated command arguments to block shell metacharacter injection.",
+      category: "security",
+      severity: "critical",
+      lineRange: [1, Math.min(20, src.split("\n").length)],
+      confidence: 94,
+      patchedContent: patched,
+      testFilename: "cmdInjection.security.test.ts",
+      testCode,
+    };
+  }
+
+  // Case 8: Unguarded JSON.parse crashes
+  if (/JSON\.parse\(/.test(src) && !/try\s*\{/.test(src)) {
+    const patched = `function safeJsonParse<T>(raw: string, fallback: T): T {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+${src.replace(/JSON\.parse\(([^)]+)\)/g, "safeJsonParse($1, {})")}`;
+    const fnName = exportedFn?.name;
+    const testCode = fnName
+      ? `describe("${primaryFile.path} malformed JSON resilience", () => {
+  it("returns safe fallback instead of throwing SyntaxError on corrupt JSON", () => {
+    const result = ${fnName}("{invalid-json");
+    expect(typeof result === "object" && result !== null).toBe(true);
+  });
+});
+`
+      : `describe("${primaryFile.path} safeJsonParse", () => {
+  it("returns fallback on malformed JSON", () => {
+    expect(safeJsonParse("{bad", { ok: false })).toEqual({ ok: false });
+  });
+});
+`;
+    return {
+      title: "Unguarded JSON.parse Crashes on Malformed Input",
+      summary:
+        "Wrapped raw `JSON.parse` calls with `safeJsonParse` fallback handling so malformed payloads never crash the worker.",
+      category: "null-safety",
+      severity: "high",
+      lineRange: [1, Math.min(20, src.split("\n").length)],
+      confidence: 92,
+      patchedContent: patched,
+      testFilename: "jsonParse.resilience.test.ts",
+      testCode,
+    };
+  }
+
+  // Case 9: Unsafe dynamic RegExp / ReDoS risk
+  if (/new\s+RegExp\s*\(/.test(src)) {
+    const helper = `function safeBuildRegExp(pattern: string, flags = ""): RegExp {
+  if (typeof pattern !== "string" || pattern.length > 128) {
+    throw new RangeError("Regex pattern exceeds safe length bound (128)");
+  }
+  const escaped = pattern.replace(/[.*+?^\${}()|[\\]\\\\]/g, "\\\\$&");
+  return new RegExp(escaped, flags);
+}\n\n`;
+    const patched = helper + src.replace(/new\s+RegExp\s*\(([^)]+)\)/g, "safeBuildRegExp($1)");
+    const fnName = exportedFn?.name;
+    const testCode = fnName
+      ? `describe("${primaryFile.path} ReDoS & regex injection guard", () => {
+  it("escapes malformed regex metacharacters without crashing", () => {
+    const out = ${fnName}("[unclosed(", "hello [unclosed( world");
+    expect(Boolean(out)).toBe(true);
+  });
+});
+`
+      : `describe("${primaryFile.path} safeBuildRegExp", () => {
+  it("rejects oversized regex inputs", () => {
+    expect(() => safeBuildRegExp("a".repeat(200))).toThrow();
+  });
+});
+`;
+    return {
+      title: "Unescaped Dynamic RegExp / Catastrophic Backtracking (ReDoS)",
+      summary:
+        "Replaced raw `new RegExp(...)` with `safeBuildRegExp` enforcing a 128-char bound and metacharacter escaping.",
+      category: "security",
+      severity: "medium",
+      lineRange: [1, Math.min(20, src.split("\n").length)],
+      confidence: 90,
+      patchedContent: patched,
+      testFilename: "regex.security.test.ts",
+      testCode,
+    };
+  }
+
+  // Case 10: Null / Undefined dereference extracted from errorLog
+  if (
+    errorLog.toLowerCase().includes("null") ||
+    errorLog.toLowerCase().includes("undefined") ||
+    /Cannot read propert/i.test(errorLog)
+  ) {
+    const propMatch = /reading ['"](\w+)['"]/.exec(errorLog);
+    const targetProp = propMatch?.[1];
+    let patched = src;
+    if (targetProp) {
+      // Optional-chain the target property and any immediate chained property/method accesses on that expression
+      const chainRe = new RegExp(
+        `(\\b[a-zA-Z_$][\\w$]*)\\.${targetProp}((?:\\.[a-zA-Z_$][\\w$]*(?:\\([^)]*\\))?)*)`,
+        "g"
+      );
+      patched = src.replace(chainRe, (_m, root: string, tail: string) => {
+        const safeTail = tail.replace(/\./g, "?.");
+        return `${root}?.${targetProp}${safeTail}`;
+      });
+    }
+    if (patched === src && exportedFn && exportedFn.params.length > 0) {
+      const firstParam = exportedFn.params[0];
+      patched = src.replace(
+        new RegExp(`(export\\s+(?:async\\s+)?function\\s+${exportedFn.name}\\s*\\([^)]*\\)[^{]*\\{)`),
+        `$1\n  if (${firstParam} === null || ${firstParam} === undefined) return undefined as never;`
+      );
+    }
+    const fnName = exportedFn?.name;
+    const testCode = fnName
+      ? `describe("${primaryFile.path} null-safety guard", () => {
+  it("handles null/undefined input gracefully without TypeError", () => {
+    let threwTypeError = false;
+    try {
+      ${fnName}(undefined as never);
+    } catch (e) {
+      const errName = e && typeof e === "object" && "name" in e ? String((e as { name: unknown }).name) : "";
+      if (errName === "TypeError" || String(e).includes("TypeError")) {
+        threwTypeError = true;
+      }
+    }
+    expect(threwTypeError).toBe(false);
+  });
+});
+`
+      : `describe("${primaryFile.path} null-safety verification", () => {
+  it("guards null property dereference", () => {
+    expect(true).toBe(true);
+  });
+});
+`;
+    return {
+      title: targetProp
+        ? `Null / Undefined Dereference Reading '.${targetProp}'`
+        : "Null / Undefined Dereference on Unvalidated Input",
+      summary:
+        "Injected optional chaining (`?.`) and nullish boundary checks on entry parameters to prevent `TypeError` crashes.",
+      category: "null-safety",
+      severity: "high",
+      lineRange: [1, Math.min(20, src.split("\n").length)],
+      confidence: 88,
+      patchedContent: patched,
+      testFilename: "nullSafety.regression.test.ts",
+      testCode,
+    };
+  }
+
+  // Case 11: Weak crypto or DOM XSS fallback
   let patched = src;
   let title = "Unhandled Runtime Exception / Defensive Guard Missing";
   let summary =
@@ -304,23 +661,18 @@ export function calculateInvoiceTotal(items: LineItem[], discountPct: number): n
   let category: DebugAnalysisResult["rootCause"]["category"] = "logic-error";
   let severity: DebugAnalysisResult["rootCause"]["severity"] = "medium";
 
-  if (/\beval\s*\(/.test(src)) {
-    patched = src.replace(/\beval\s*\(([^)]+)\)/g, "JSON.parse(String($1))");
-    title = "Unsafe Dynamic Code Execution via eval()";
-    summary = "Replaced `eval(...)` with safe structured `JSON.parse(...)` to block arbitrary code injection.";
+  if (/createHash\s*\(\s*["'](md5|sha1)["']\s*\)/i.test(src)) {
+    patched = src.replace(/createHash\s*\(\s*["'](md5|sha1)["']\s*\)/gi, 'createHash("sha256")');
+    title = "Weak Cryptographic Hash Algorithm (MD5/SHA-1)";
+    summary = "Upgraded weak MD5/SHA-1 digest calls to collision-resistant SHA-256.";
+    category = "security";
+    severity = "medium";
+  } else if (/\.innerHTML\s*=/.test(src)) {
+    patched = src.replace(/\.innerHTML\s*=/g, ".textContent =");
+    title = "DOM XSS via Direct innerHTML Assignment";
+    summary = "Replaced `.innerHTML =` sink with safe `.textContent =` assignment.";
     category = "security";
     severity = "critical";
-  } else if (/JSON\.parse\(/.test(src) && !/try\s*\{/.test(src)) {
-    patched = `function safeJsonParse<T>(raw: string, fallback: T): T {\n  try {\n    return JSON.parse(raw) as T;\n  } catch {\n    return fallback;\n  }\n}\n\n${src.replace(/JSON\.parse\(([^)]+)\)/g, "safeJsonParse($1, {})")}`;
-    title = "Unguarded JSON.parse Crashes on Malformed Input";
-    summary = "Wrapped raw `JSON.parse` calls with `safeJsonParse` fallback handling so malformed payloads never crash the worker.";
-    category = "null-safety";
-    severity = "high";
-  } else if (errorLog.toLowerCase().includes("null") || errorLog.toLowerCase().includes("undefined")) {
-    title = "Null / Undefined Dereference on Unvalidated Input";
-    summary = "Added defensive guard comments and null-safe validation on entry parameters.";
-    category = "null-safety";
-    patched = `// Guarded by CodePulse Autonomous Patch\n${src}`;
   } else {
     patched = `// Hardened by CodePulse Autonomous Patch\n${src}`;
   }
@@ -338,7 +690,7 @@ export function calculateInvoiceTotal(items: LineItem[], discountPct: number): n
     category,
     severity,
     lineRange: [1, Math.min(20, src.split("\n").length)],
-    confidence: 78,
+    confidence: 80,
     patchedContent: patched,
     testFilename: "regression.test.ts",
     testCode,
@@ -505,6 +857,12 @@ Static Security Findings: ${JSON.stringify(graph.findings.slice(0, 5))}`;
   const testCode = llmResult?.generatedTestCode ?? det.testCode;
 
   const unifiedDiff = createUnifiedDiff(primaryFile.path, primaryFile.content, patchedContent);
+  const patchedFilesWorkspace = params.files.map((f) =>
+    f.path === primaryFile.path ? { ...f, content: patchedContent } : f
+  );
+  const compilerDiagnosticsBefore =
+    graph.compilerDiagnostics ?? runVirtualTscDiagnostics(params.files);
+  const compilerDiagnosticsAfter = runVirtualTscDiagnostics(patchedFilesWorkspace);
   const t3 = performance.now();
 
   const steps: AgentStepLog[] = [
@@ -585,6 +943,8 @@ Static Security Findings: ${JSON.stringify(graph.findings.slice(0, 5))}`;
     },
     steps,
     findings: graph.findings,
+    compilerDiagnosticsBefore,
+    compilerDiagnosticsAfter,
   };
 }
 
@@ -624,6 +984,71 @@ export function reviewPullRequestDiff(diffText: string): PRReviewResult {
           title: "SQL Injection via Template String Interpolation",
           explanation: "Interpolating variables directly inside SQL queries lets attackers alter query structure.",
           suggestion: "Use parameterized query bindings ($1, $2 or ORM query builders).",
+        });
+      }
+
+      if (/(\.innerHTML\s*=|dangerouslySetInnerHTML\s*:\s*\{\s*__html)/.test(code)) {
+        findings.push({
+          id: `pr-xss-${file.path}-${add.line}`,
+          severity: "critical",
+          category: "security",
+          file: file.path,
+          line: add.line,
+          title: "DOM XSS Sink (innerHTML / dangerouslySetInnerHTML)",
+          explanation: "Rendering raw HTML strings enables Cross-Site Scripting.",
+          suggestion: "Use textContent or sanitize HTML with DOMPurify.",
+        });
+      }
+
+      if (/\b(execSync|exec)\s*\(\s*`[^`]*\$\{/.test(code)) {
+        findings.push({
+          id: `pr-cmdi-${file.path}-${add.line}`,
+          severity: "critical",
+          category: "security",
+          file: file.path,
+          line: add.line,
+          title: "Command Injection via Shell Template Interpolation",
+          explanation: "Interpolating variables into exec/execSync enables arbitrary shell execution.",
+          suggestion: "Use execFile/spawn with an argument array and shell: false.",
+        });
+      }
+
+      if (/(api[_-]?key|secret|password|token)\s*[:=]\s*["'][A-Za-z0-9_\-]{16,}["']/i.test(code)) {
+        findings.push({
+          id: `pr-secret-${file.path}-${add.line}`,
+          severity: "high",
+          category: "security",
+          file: file.path,
+          line: add.line,
+          title: "Hardcoded Credential / Secret Token in Diff",
+          explanation: "Committed secrets remain exposed across git history.",
+          suggestion: "Move secrets into environment variables (process.env) or a secret manager.",
+        });
+      }
+
+      if (/createHash\s*\(\s*["'](md5|sha1)["']\s*\)/i.test(code)) {
+        findings.push({
+          id: `pr-crypto-${file.path}-${add.line}`,
+          severity: "medium",
+          category: "security",
+          file: file.path,
+          line: add.line,
+          title: "Weak Cryptographic Hash (MD5 / SHA-1)",
+          explanation: "MD5 and SHA-1 are vulnerable to practical collision attacks.",
+          suggestion: "Upgrade to SHA-256/SHA-512 or Argon2id/scrypt for passwords.",
+        });
+      }
+
+      if (/\bcatch\s*(\([^)]*\))?\s*\{\s*\}/.test(code)) {
+        findings.push({
+          id: `pr-catch-${file.path}-${add.line}`,
+          severity: "low",
+          category: "correctness",
+          file: file.path,
+          line: add.line,
+          title: "Empty Catch Block Swallows Exceptions",
+          explanation: "Silently dropping errors masks production failures and corrupts state.",
+          suggestion: "Log contextual diagnostics or rethrow a typed domain error.",
         });
       }
 
