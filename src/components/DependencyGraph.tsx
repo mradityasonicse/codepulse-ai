@@ -59,7 +59,7 @@ export function DependencyGraph({
 
   if (positioned.length === 0) {
     return (
-      <div className="h-[360px] flex items-center justify-center text-xs font-mono text-zinc-500">
+      <div className="h-[360px] flex items-center justify-center text-xs font-mono text-zinc-400">
         No source modules loaded.
       </div>
     );
@@ -187,9 +187,26 @@ export function DependencyGraph({
             <g
               key={node.id}
               transform={`translate(${node.x}, ${node.y})`}
+              role="button"
+              tabIndex={0}
+              aria-pressed={isSelected}
+              aria-label={`${node.id}, risk score ${node.riskScore}, ${node.findingsCount} findings`}
               onClick={() => onSelectNode(node.id)}
-              className="cursor-pointer group"
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.preventDefault();
+                  onSelectNode(node.id);
+                }
+              }}
+              className="cursor-pointer group focus-visible:outline-none"
             >
+              <circle
+                r={isSelected ? 28 : 24}
+                fill="none"
+                stroke="#22D3EE"
+                strokeWidth={1.5}
+                className="opacity-0 group-focus-visible:opacity-100 transition-opacity"
+              />
               <circle
                 r={isSelected ? 24 : 20}
                 fill={fillColor}

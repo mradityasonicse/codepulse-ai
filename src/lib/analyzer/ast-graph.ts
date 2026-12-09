@@ -1,4 +1,5 @@
 import ts from "typescript";
+import { scanFileFindings } from "@/lib/analyzer/security-rules";
 import { runVirtualTscDiagnostics } from "@/lib/analyzer/tsc-diagnostics";
 import type {
   CodebaseGraph,
@@ -7,6 +8,8 @@ import type {
   GraphNode,
   SecurityFinding,
 } from "@/types/codepulse";
+
+export { scanFileFindings };
 
 function inferLanguage(path: string, explicit?: string): string {
   if (explicit) return explicit;
@@ -33,14 +36,10 @@ function resolveImportPath(fromFile: string, specifier: string, allFiles: Set<st
   } else {
     const dirParts = normalizePath(fromFile).split("/");
     dirParts.pop();
-    const specParts = specifier.split("/");
-    for (const part of specParts) {
+    for (const part of specifier.split("/")) {
       if (part === ".") continue;
-      if (part === "..") {
-        dirParts.pop();
-      } else {
-        dirParts.push(part);
-      }
+      if (part === "..") dirParts.pop();
+      else dirParts.push(part);
     }
     candidateBase = dirParts.join("/");
   }
@@ -48,12 +47,9 @@ function resolveImportPath(fromFile: string, specifier: string, allFiles: Set<st
   const extensions = ["", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".py", "/index.ts", "/index.tsx", "/index.js"];
   for (const ext of extensions) {
     const candidate = normalizePath(candidateBase + ext);
-    if (allFiles.has(candidate)) {
-      return candidate;
-    }
+    if (allFiles.has(candidate)) return candidate;
   }
 
-  // Try matching suffix if project has no src/ prefix
   if (specifier.startsWith("@/")) {
     const bare = specifier.slice(2);
     for (const ext of extensions) {
@@ -86,18 +82,13 @@ function analyzeTypeScriptAst(filePath: string, content: string): ParsedFileDeta
   let complexity = 1;
 
   function visit(node: ts.Node) {
-    // Imports
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
       const specifier = node.moduleSpecifier.text;
       const symbols: string[] = [];
-      if (node.importClause?.name) {
-        symbols.push(node.importClause.name.text);
-      }
+      if (node.importClause?.name) symbols.push(node.importClause.name.text);
       if (node.importClause?.namedBindings) {
         if (ts.isNamedImports(node.importClause.namedBindings)) {
-          for (const el of node.importClause.namedBindings.elements) {
-            symbols.push(el.name.text);
-          }
+          for (const el of node.importClause.namedBindings.elements) symbols.push(el.name.text);
         } else if (ts.isNamespaceImport(node.importClause.namedBindings)) {
           symbols.push(`* as ${node.importClause.namedBindings.name.text}`);
         }
@@ -105,26 +96,19 @@ function analyzeTypeScriptAst(filePath: string, content: string): ParsedFileDeta
       imports.push({ specifier, symbols });
     }
 
-    // Export declarations / modifiers
     const modifiers = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
     const isExported = modifiers?.some((m) => m.kind === ts.SyntaxKind.ExportKeyword);
     if (isExported) {
-      if (ts.isFunctionDeclaration(node) && node.name) {
-        exports.push(node.name.text);
-      } else if (ts.isClassDeclaration(node) && node.name) {
-        exports.push(node.name.text);
-      } else if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) {
-        exports.push(node.name.text);
-      } else if (ts.isVariableStatement(node)) {
+      if (ts.isFunctionDeclaration(node) && node.name) exports.push(node.name.text);
+      else if (ts.isClassDeclaration(node) && node.name) exports.push(node.name.text);
+      else if (ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) exports.push(node.name.text);
+      else if (ts.isVariableStatement(node)) {
         for (const decl of node.declarationList.declarations) {
-          if (ts.isIdentifier(decl.name)) {
-            exports.push(decl.name.text);
-          }
+          if (ts.isIdentifier(decl.name)) exports.push(decl.name.text);
         }
       }
     }
 
-    // Cyclomatic complexity branches
     if (
       ts.isIfStatement(node) ||
       ts.isConditionalExpression(node) ||
@@ -160,8 +144,7 @@ function analyzePythonOrGeneric(content: string): ParsedFileDetails {
   const exports: string[] = [];
   let complexity = 1;
 
-  const lines = content.split("\n");
-  for (const line of lines) {
+  for (const line of content.split("\n")) {
     const trimmed = line.trim();
     const pyFrom = /^from\s+([\w.]+)\s+import\s+(.+)$/.exec(trimmed);
     if (pyFrom) {
@@ -171,186 +154,13 @@ function analyzePythonOrGeneric(content: string): ParsedFileDetails {
       });
     }
     const pyDef = /^(?:async\s+)?def\s+([a-zA-Z_]\w*)\s*\(/.exec(trimmed);
-    if (pyDef && !pyDef[1].startsWith("_")) {
-      exports.push(pyDef[1]);
-    }
+    if (pyDef && !pyDef[1].startsWith("_")) exports.push(pyDef[1]);
     const pyClass = /^class\s+([A-Z]\w*)/.exec(trimmed);
     if (pyClass) exports.push(pyClass[1]);
-
     if (/^(if|elif|for|while|except)\b/.test(trimmed)) complexity++;
   }
 
   return { imports, exports, complexity };
-}
-
-interface SecurityRule {
-  ruleId: string;
-  severity: SecurityFinding["severity"];
-  title: string;
-  description: string;
-  remediation: string;
-  pattern: RegExp;
-}
-
-const SECURITY_RULES: SecurityRule[] = [
-  {
-    ruleId: "CP-SEC-001",
-    severity: "critical",
-    title: "Dynamic Code Execution (eval / new Function)",
-    description: "Executing arbitrary strings as code enables Remote Code Execution (RCE) or XSS.",
-    remediation: "Replace dynamic evaluation with structured JSON parsing or an explicit allowlisted dispatch table.",
-    pattern: /\b(eval|new\s+Function)\s*\(/,
-  },
-  {
-    ruleId: "CP-SEC-002",
-    severity: "critical",
-    title: "Command Injection Vector (exec / execSync)",
-    description: "Shell execution with interpolated strings allows command injection.",
-    remediation: "Use execFile/spawn with an argument array and shell: false.",
-    pattern: /\b(execSync|exec)\s*\(\s*`[^`]*\$\{/,
-  },
-  {
-    ruleId: "CP-SEC-003",
-    severity: "high",
-    title: "Potential SQL String Interpolation",
-    description: "Interpolating variables directly into SQL strings risks SQL injection.",
-    remediation: "Use parameterized queries or prepared statements ($1, ? placeholders).",
-    pattern: /`[^`]*\b(SELECT|INSERT|UPDATE|DELETE)\b[^`]*\$\{/i,
-  },
-  {
-    ruleId: "CP-SEC-004",
-    severity: "high",
-    title: "Prototype Pollution / Unsafe Property Merge",
-    description: "Unchecked recursive key assignment can mutate Object.prototype (__proto__, constructor).",
-    remediation: "Reject '__proto__', 'constructor', and 'prototype' keys or use Object.create(null) / Map.",
-    pattern: /(\[key\]\s*=|Object\.assign\([^)]*req\.body)/,
-  },
-  {
-    ruleId: "CP-SEC-005",
-    severity: "high",
-    title: "Hardcoded Credential / API Secret Pattern",
-    description: "Secret tokens committed to source code expose accounts via git history.",
-    remediation: "Load secrets from environment variables (process.env) or a secret manager.",
-    pattern: /(api[_-]?key|secret|password|token)\s*[:=]\s*["'][A-Za-z0-9_\-]{16,}["']/i,
-  },
-  {
-    ruleId: "CP-REL-001",
-    severity: "medium",
-    title: "Unbounded Regex / ReDoS Risk",
-    description: "Nested quantifiers in RegExp can cause catastrophic backtracking on crafted inputs.",
-    remediation: "Simplify regex quantifiers, enforce max input length, or use linear-time parsing.",
-    pattern: /new\s+RegExp\(|(\([^)]*[+*][^)]*\)[+*])/,
-  },
-  {
-    ruleId: "CP-REL-002",
-    severity: "medium",
-    title: "Non-Atomic Check-Then-Act Async State",
-    description: "Checking async state and mutating after an await creates race-condition windows.",
-    remediation: "Acquire an in-flight lock / atomic reservation before awaiting I/O.",
-    pattern: /await\s+[^;]*(get|find|check|fetch)[^;]*;[\s\S]{0,120}?await\s+[^;]*(set|save|charge|create|update)/i,
-  },
-  {
-    ruleId: "CP-REL-003",
-    severity: "medium",
-    title: "Unsafe JSON.parse Without Guard",
-    description: "Unhandled JSON.parse throws SyntaxError on malformed external payloads.",
-    remediation: "Wrap JSON.parse in try/catch and validate the parsed object with Zod.",
-    pattern: /JSON\.parse\(/,
-  },
-  {
-    ruleId: "CP-SEC-006",
-    severity: "critical",
-    title: "DOM XSS Sink (innerHTML / dangerouslySetInnerHTML)",
-    description: "Assigning unsanitized HTML strings to DOM sinks enables Cross-Site Scripting (XSS).",
-    remediation: "Use textContent or sanitize HTML with DOMPurify before rendering.",
-    pattern: /(\.innerHTML\s*=|dangerouslySetInnerHTML\s*:\s*\{\s*__html)/,
-  },
-  {
-    ruleId: "CP-SEC-007",
-    severity: "high",
-    title: "Path Traversal Vector (Unchecked File Path Join)",
-    description: "Joining user-supplied paths without resolving & checking root prefix allows '../' escape.",
-    remediation: "Use path.resolve(baseDir, input) and verify resolved.startsWith(path.resolve(baseDir) + path.sep).",
-    pattern: /\b(path\.join|readFileSync|readFile|createReadStream)\s*\([^)]*(req\.|params\.|query\.|userPath|filePath|filename|input)/,
-  },
-  {
-    ruleId: "CP-SEC-008",
-    severity: "high",
-    title: "Server-Side Request Forgery (SSRF) Risk",
-    description: "Passing unvalidated external URLs to fetch/axios exposes internal metadata endpoints.",
-    remediation: "Validate URL protocol (https:), allowlist target hostnames, and block private IP ranges.",
-    pattern: /\bfetch\s*\(\s*(`[^`]*\$\{|req\.|params\.|query\.|targetUrl|webhookUrl)/,
-  },
-  {
-    ruleId: "CP-SEC-009",
-    severity: "medium",
-    title: "Weak Cryptographic Hash (MD5 / SHA-1)",
-    description: "MD5 and SHA-1 are collision-vulnerable and unsuitable for integrity or password hashing.",
-    remediation: "Use SHA-256/SHA-512 for digests and Argon2id/scrypt/bcrypt for passwords.",
-    pattern: /createHash\s*\(\s*["'](md5|sha1)["']\s*\)/i,
-  },
-  {
-    ruleId: "CP-REL-004",
-    severity: "low",
-    title: "Empty Catch Block Swallows Runtime Errors",
-    description: "Empty catch blocks hide unexpected exceptions and corrupt downstream invariants.",
-    remediation: "Log structured error context or rethrow domain-specific errors.",
-    pattern: /\bcatch\s*(\([^)]*\))?\s*\{\s*\}/,
-  },
-];
-
-export function scanFileFindings(file: CodeFile): SecurityFinding[] {
-  const findings: SecurityFinding[] = [];
-  const lines = file.content.split("\n");
-
-  lines.forEach((lineText, idx) => {
-    const trimmed = lineText.trim();
-    if (trimmed.startsWith("//") || trimmed.startsWith("*")) return;
-
-    for (const rule of SECURITY_RULES) {
-      if (rule.ruleId === "CP-REL-002") continue; // Multi-line rule handled below
-      if (rule.ruleId === "CP-REL-003") {
-        // Check if nearby lines have try {
-        const contextWindow = lines.slice(Math.max(0, idx - 4), idx + 1).join("\n");
-        if (/\btry\s*\{/.test(contextWindow)) continue;
-      }
-      if (rule.pattern.test(lineText)) {
-        findings.push({
-          id: `${rule.ruleId}-${file.path}-${idx + 1}`,
-          ruleId: rule.ruleId,
-          severity: rule.severity,
-          title: rule.title,
-          description: rule.description,
-          file: file.path,
-          line: idx + 1,
-          snippet: trimmed.slice(0, 140),
-          remediation: rule.remediation,
-        });
-      }
-    }
-  });
-
-  // Check multi-line async race heuristic
-  const raceRule = SECURITY_RULES.find((r) => r.ruleId === "CP-REL-002");
-  if (raceRule) {
-    const match = raceRule.pattern.exec(file.content);
-    if (match) {
-      const lineNum = file.content.slice(0, match.index).split("\n").length;
-      findings.push({
-        id: `${raceRule.ruleId}-${file.path}-${lineNum}`,
-        ruleId: raceRule.ruleId,
-        severity: raceRule.severity,
-        title: raceRule.title,
-        description: raceRule.description,
-        file: file.path,
-        line: lineNum,
-        snippet: lines[lineNum - 1]?.trim().slice(0, 140) ?? "",
-        remediation: raceRule.remediation,
-      });
-    }
-  }
-
-  return findings;
 }
 
 function findCircularDependencies(adj: Map<string, string[]>): string[][] {
@@ -392,8 +202,8 @@ function findCircularDependencies(adj: Map<string, string[]>): string[][] {
   return cycles;
 }
 
+/** Computes transitive upstream callers impacted by changes to `targetFile`. */
 export function computeBlastRadius(graph: CodebaseGraph, targetFile: string): string[] {
-  // Reverse adjacency: who depends on targetFile (directly or transitively)
   const reverseAdj = new Map<string, string[]>();
   for (const edge of graph.edges) {
     const list = reverseAdj.get(edge.target) ?? [];
@@ -419,11 +229,9 @@ export function computeBlastRadius(graph: CodebaseGraph, targetFile: string): st
   return impacted;
 }
 
+/** Builds a full AST dependency graph, cyclomatic metrics, security findings, and TSC diagnostics. */
 export function buildCodebaseGraph(rawFiles: CodeFile[]): CodebaseGraph {
-  const files = rawFiles.map((f) => ({
-    ...f,
-    path: normalizePath(f.path),
-  }));
+  const files = rawFiles.map((f) => ({ ...f, path: normalizePath(f.path) }));
   const fileSet = new Set(files.map((f) => f.path));
 
   const parsedMap = new Map<string, ParsedFileDetails>();
@@ -438,7 +246,6 @@ export function buildCodebaseGraph(rawFiles: CodeFile[]): CodebaseGraph {
       lang === "typescript" || lang === "javascript"
         ? analyzeTypeScriptAst(f.path, f.content)
         : analyzePythonOrGeneric(f.content);
-
     parsedMap.set(f.path, details);
     allFindings.push(...scanFileFindings(f));
   }
@@ -449,12 +256,7 @@ export function buildCodebaseGraph(rawFiles: CodeFile[]): CodebaseGraph {
       const target = resolveImportPath(f.path, imp.specifier, fileSet);
       if (target && target !== f.path) {
         adj.get(f.path)!.push(target);
-        edges.push({
-          source: f.path,
-          target,
-          symbols: imp.symbols,
-          isCircular: false,
-        });
+        edges.push({ source: f.path, target, symbols: imp.symbols, isCircular: false });
       }
     }
   }
@@ -462,14 +264,10 @@ export function buildCodebaseGraph(rawFiles: CodeFile[]): CodebaseGraph {
   const circularDependencies = findCircularDependencies(adj);
   const circularPairs = new Set<string>();
   for (const cycle of circularDependencies) {
-    for (let i = 0; i < cycle.length - 1; i++) {
-      circularPairs.add(`${cycle[i]}->${cycle[i + 1]}`);
-    }
+    for (let i = 0; i < cycle.length - 1; i++) circularPairs.add(`${cycle[i]}->${cycle[i + 1]}`);
   }
   for (const edge of edges) {
-    if (circularPairs.has(`${edge.source}->${edge.target}`)) {
-      edge.isCircular = true;
-    }
+    if (circularPairs.has(`${edge.source}->${edge.target}`)) edge.isCircular = true;
   }
 
   const inDegreeMap = new Map<string, number>();
@@ -492,18 +290,13 @@ export function buildCodebaseGraph(rawFiles: CodeFile[]): CodebaseGraph {
       return acc + 3;
     }, 0);
 
-    const riskScore = Math.min(
-      100,
-      Math.round(details.complexity * 5 + inDeg * 12 + outDeg * 4 + severityBonus)
-    );
+    const riskScore = Math.min(100, Math.round(details.complexity * 5 + inDeg * 12 + outDeg * 4 + severityBonus));
     const parts = f.path.split("/");
-    const label = parts[parts.length - 1] ?? f.path;
-    const directory = parts.slice(0, -1).join("/") || "root";
 
     return {
       id: f.path,
-      label,
-      directory,
+      label: parts[parts.length - 1] ?? f.path,
+      directory: parts.slice(0, -1).join("/") || "root",
       language: inferLanguage(f.path, f.language),
       loc,
       complexity: details.complexity,
@@ -520,23 +313,16 @@ export function buildCodebaseGraph(rawFiles: CodeFile[]): CodebaseGraph {
     nodes,
     edges,
     circularDependencies,
-    hotspots: [...nodes]
-      .sort((a, b) => b.riskScore - a.riskScore)
-      .slice(0, 3)
-      .map((n) => n.id),
+    hotspots: [...nodes].sort((a, b) => b.riskScore - a.riskScore).slice(0, 3).map((n) => n.id),
     findings: allFindings,
     compilerDiagnostics: runVirtualTscDiagnostics(files),
     metrics: {
       totalFiles: nodes.length,
       totalLoc: nodes.reduce((sum, n) => sum + n.loc, 0),
       avgComplexity:
-        nodes.length > 0
-          ? Number((nodes.reduce((sum, n) => sum + n.complexity, 0) / nodes.length).toFixed(1))
-          : 0,
+        nodes.length > 0 ? Number((nodes.reduce((sum, n) => sum + n.complexity, 0) / nodes.length).toFixed(1)) : 0,
       maxBlastRadius: 0,
-      criticalFindings: allFindings.filter(
-        (f) => f.severity === "critical" || f.severity === "high"
-      ).length,
+      criticalFindings: allFindings.filter((f) => f.severity === "critical" || f.severity === "high").length,
     },
   };
 

@@ -87,7 +87,8 @@ function compileAndPrepareSandbox(moduleSource: string, testCode: string): Regis
   });
 
   let fallbackSeq = 0;
-  const sandboxState: Record<string, unknown> = {};
+  const sandboxState = Object.create(null) as Record<string, unknown>;
+  const BLOCKED_PROPS = new Set(["__proto__", "constructor", "prototype"]);
 
   const requireShim = () =>
     new Proxy(
@@ -95,8 +96,11 @@ function compileAndPrepareSandbox(moduleSource: string, testCode: string): Regis
       {
         get(_target, prop: string) {
           if (prop === "__esModule") return true;
+          if (BLOCKED_PROPS.has(prop)) return undefined;
           return (...args: unknown[]) => {
-            const override = sandboxState[prop];
+            const override = Object.prototype.hasOwnProperty.call(sandboxState, prop)
+              ? sandboxState[prop]
+              : undefined;
             if (typeof override === "function") {
               return (override as (...a: unknown[]) => unknown)(...args);
             }
@@ -152,7 +156,9 @@ function compileAndPrepareSandbox(moduleSource: string, testCode: string): Regis
   };
   contextObj.globalThis = sandboxState;
 
-  const context = vm.createContext(contextObj);
+  const context = vm.createContext(contextObj, {
+    codeGeneration: { strings: false, wasm: false },
+  });
 
   vm.runInContext(transpiledModule, context, { timeout: 1000 });
   for (const [key, val] of Object.entries(moduleObj.exports)) {

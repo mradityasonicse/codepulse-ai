@@ -13,9 +13,16 @@ const AnalyzeRepoRequestSchema = z
     message: "Provide either 'githubRepo' or 'files'.",
   });
 
+/** Analyzes either a public GitHub repository or a submitted CodeFile workspace. */
 export async function POST(request: Request) {
   try {
-    const body = await request.json();
+    let body: unknown;
+    try {
+      body = await request.json();
+    } catch {
+      return NextResponse.json({ error: "Malformed JSON request body" }, { status: 400 });
+    }
+
     const parsed = AnalyzeRepoRequestSchema.safeParse(body);
     if (!parsed.success) {
       return NextResponse.json(
@@ -27,9 +34,12 @@ export async function POST(request: Request) {
     if (parsed.data.githubRepo) {
       const repoData = await fetchPublicGitHubRepo(parsed.data.githubRepo);
       const graph = buildCodebaseGraph(repoData.files);
+      const slug = `${repoData.owner}/${repoData.repo}`;
       return NextResponse.json({
         source: "github",
-        repo: `${repoData.owner}/${repoData.repo}`,
+        owner: repoData.owner,
+        repo: repoData.repo,
+        slug,
         defaultBranch: repoData.defaultBranch,
         files: repoData.files,
         graph,

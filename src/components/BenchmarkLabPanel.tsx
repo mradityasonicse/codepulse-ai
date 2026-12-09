@@ -57,7 +57,7 @@ export function BenchmarkLabPanel({ initialReport = null }: BenchmarkLabPanelPro
       </div>
 
       {errorMsg && (
-        <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-xs font-mono text-red-200">
+        <div role="alert" className="rounded-lg border border-red-500/40 bg-red-500/10 px-4 py-2.5 text-xs font-mono text-red-200">
           {errorMsg}
         </div>
       )}
@@ -79,7 +79,7 @@ export function BenchmarkLabPanel({ initialReport = null }: BenchmarkLabPanelPro
           {/* Summary KPI Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <div className="panel-surface rounded-lg p-3.5">
-              <div className="text-[10px] font-mono uppercase text-zinc-500">Pass@1 Verified</div>
+              <div className="text-[10px] font-mono uppercase text-zinc-400">Pass@1 Verified</div>
               <div className="text-xl font-bold font-mono text-emerald-400 mt-1">
                 {report.passAt1Rate}%
               </div>
@@ -88,7 +88,7 @@ export function BenchmarkLabPanel({ initialReport = null }: BenchmarkLabPanelPro
               </div>
             </div>
             <div className="panel-surface rounded-lg p-3.5">
-              <div className="text-[10px] font-mono uppercase text-zinc-500">
+              <div className="text-[10px] font-mono uppercase text-zinc-400">
                 Fault Localization
               </div>
               <div className="text-xl font-bold font-mono text-cyan-400 mt-1">
@@ -99,7 +99,7 @@ export function BenchmarkLabPanel({ initialReport = null }: BenchmarkLabPanelPro
               </div>
             </div>
             <div className="panel-surface rounded-lg p-3.5">
-              <div className="text-[10px] font-mono uppercase text-zinc-500">
+              <div className="text-[10px] font-mono uppercase text-zinc-400">
                 RED → GREEN Proof
               </div>
               <div className="text-xl font-bold font-mono text-orange-400 mt-1">
@@ -110,7 +110,7 @@ export function BenchmarkLabPanel({ initialReport = null }: BenchmarkLabPanelPro
               </div>
             </div>
             <div className="panel-surface rounded-lg p-3.5">
-              <div className="text-[10px] font-mono uppercase text-zinc-500">
+              <div className="text-[10px] font-mono uppercase text-zinc-400">
                 Avg Case Latency
               </div>
               <div className="text-xl font-bold font-mono text-white mt-1">
@@ -129,22 +129,22 @@ export function BenchmarkLabPanel({ initialReport = null }: BenchmarkLabPanelPro
                 <ShieldCheck className="w-4 h-4 text-emerald-400" />
                 <h3 className="text-sm font-semibold text-white">Per-Case Verification Matrix</h3>
               </div>
-              <span className="text-[11px] font-mono text-zinc-500">
+              <span className="text-[11px] font-mono text-zinc-400">
                 Ran at {new Date(report.generatedAt).toLocaleTimeString()}
               </span>
             </div>
 
             <table className="w-full text-left border-collapse text-xs font-mono">
               <thead>
-                <tr className="border-b border-white/[0.08] text-[10px] uppercase text-zinc-500">
-                  <th className="py-2 pr-3">ID</th>
-                  <th className="py-2 pr-3">Benchmark Task</th>
-                  <th className="py-2 pr-3">Category</th>
-                  <th className="py-2 pr-3">Baseline (RED)</th>
-                  <th className="py-2 pr-3">Patched (GREEN)</th>
-                  <th className="py-2 pr-3">TSC Errors</th>
-                  <th className="py-2 pr-3">Latency</th>
-                  <th className="py-2">Verdict</th>
+                <tr className="border-b border-white/[0.08] text-[10px] uppercase text-zinc-400">
+                  <th scope="col" className="py-2 pr-3">ID</th>
+                  <th scope="col" className="py-2 pr-3">Benchmark Task</th>
+                  <th scope="col" className="py-2 pr-3">Category</th>
+                  <th scope="col" className="py-2 pr-3">Baseline (RED)</th>
+                  <th scope="col" className="py-2 pr-3">Patched (GREEN)</th>
+                  <th scope="col" className="py-2 pr-3">TSC Errors</th>
+                  <th scope="col" className="py-2 pr-3">Latency</th>
+                  <th scope="col" className="py-2">Verdict</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/[0.05]">
@@ -153,7 +153,7 @@ export function BenchmarkLabPanel({ initialReport = null }: BenchmarkLabPanelPro
                     <td className="py-2.5 pr-3 text-cyan-300 whitespace-nowrap">{c.id}</td>
                     <td className="py-2.5 pr-3 text-zinc-200 font-sans font-medium">
                       <div>{c.title}</div>
-                      <div className="text-[11px] font-mono text-zinc-500">{c.detectedFile}</div>
+                      <div className="text-[11px] font-mono text-zinc-400">{c.detectedFile}</div>
                     </td>
                     <td className="py-2.5 pr-3">
                       <span className="px-2 py-0.5 rounded bg-white/[0.05] text-zinc-300 text-[10px] uppercase">
